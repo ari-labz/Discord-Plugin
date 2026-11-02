@@ -2,18 +2,20 @@ using ARI.Common;
 using System.Net;
 using System.Text;
 using ARI.LLM;
+using ARI.Sdk;
 using Discord;
 using Discord.Audio;
 using Discord.Net;
 using Discord.WebSocket;
 using DiscordAttachment = global::Discord.Attachment;
-using LlmAttachment = ARI.LLM.Attachment;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace ARI.Plugins.Discord;
 
-public class DiscordModule : BackgroundService, IDiscordModule
+public record VoiceChannelInfo(ulong ChannelId, string ChannelName, ulong GuildId, string GuildName);
+
+public class DiscordModule : BackgroundService
 {
     private const int MAX_MESSAGE_LENGTH = 2000;
     private const int MESSAGE_SEND_DELAY_MS = 500;
@@ -24,11 +26,12 @@ public class DiscordModule : BackgroundService, IDiscordModule
     private const int SILENCE_TIMEOUT_MS = 1000;
     private const int CRASH_RECOVERY_DELAY_MS = 8000;
 
-    private static readonly HashSet<string> ReadableExtensions = new(StringComparer.OrdinalIgnoreCase)
-        { ".txt", ".md", ".cs", ".py", ".js", ".ts", ".json", ".yaml", ".yml", ".toml", ".xml", ".html", ".css", ".sh", ".log" };
+    public const string SERVICE = "discord";
+    private const long MAX_FILE_BYTES = 10 * 1024 * 1024;
 
     private readonly DiscordSocketClient client;
     private readonly DiscordConfig config;
+    private readonly IPluginHost host;
     private readonly LLMModule llmModule;
     private readonly HttpClient httpClient = new();
     private readonly ILogger _logger;
@@ -48,8 +51,6 @@ public class DiscordModule : BackgroundService, IDiscordModule
     private static readonly byte[] SilenceFrame = new byte[48000 / 50 * 2 * 2];
     
     
-    private const string PassToken = "[PASS]";
-
     private static string BuildDmPlatformContext(ulong masterDiscordId, string username)
     {
         return $"You are in a Discord DM with {username}, who is NOT your master (your master's Discord user ID is {masterDiscordId}). " +
@@ -68,9 +69,10 @@ public class DiscordModule : BackgroundService, IDiscordModule
             "Only write a text reply if the user asked a direct question or an action explicitly failed.";
     }
 
-    public DiscordModule(ILoggerFactory loggerFactory, LLMModule llmModule, DiscordConfig config)
+    public DiscordModule(IPluginHost host, LLMModule llmModule, DiscordConfig config)
     {
-        _logger = loggerFactory.CreateLogger("ARI.Discord");
+        this.host = host;
+        _logger = host.Loggers.CreateLogger("ARI.Discord");
         _logger.LogInformation("Initialising Discord...");
 
         this.llmModule = llmModule;
@@ -89,33 +91,6 @@ public class DiscordModule : BackgroundService, IDiscordModule
         client.MessageReceived     += message => { _ = Task.Run(() => OnMessageReceived(message)); return Task.CompletedTask; };
         client.SlashCommandExecuted += cmd => { _ = Task.Run(() => OnSlashCommand(cmd)); return Task.CompletedTask; };
         client.UserVoiceStateUpdated += OnUserVoiceStateUpdated;
-        llmModule.ThreadWoke         += (key, reply) => _ = DeliverWokenReply(key, reply);
-    }
-
-    // A Discord thread that a sub-thread's report woke: its reply goes where the conversation is, the server's
-    // last active text channel or the person's DMs.
-    private async Task DeliverWokenReply(string threadKey, string reply)
-    {
-        reply = reply.Replace("<!--ari-batch-end-->", "").Trim();
-        if (reply.Length == 0 || reply.Equals(PassToken, StringComparison.OrdinalIgnoreCase)) return;
-        string[] parts = threadKey.Split(':');
-        if (parts.Length < 2 || !ulong.TryParse(parts[1], out ulong id)) return;
-        try
-        {
-            if (parts[0] == "guild" && lastTextChannels.TryGetValue(id, out ISocketMessageChannel? channel))
-            {
-                foreach (string chunk in SplitIntoChunks(reply))
-                {
-                    await channel.SendMessageAsync(chunk);
-                    await Task.Delay(MESSAGE_SEND_DELAY_MS);
-                }
-            }
-            else if (parts[0] == "dm" && await SendDirectMessageAsync(id, reply) is { } failure)
-                _logger.LogWarning("Couldn't deliver woken reply [{ThreadKey}]: {Failure}", threadKey, failure);
-            else if (parts[0] is "guild" or "dm")
-                _logger.LogInformation("Delivered woken reply [{ThreadKey}]", threadKey);
-        }
-        catch (Exception ex) { _logger.LogWarning("Couldn't deliver woken reply [{ThreadKey}]: {Error}", threadKey, ex.Message); }
     }
 
     // Tripped when Discord rejects our credentials (401 / invalid token). Discord.Net would otherwise
@@ -134,7 +109,6 @@ public class DiscordModule : BackgroundService, IDiscordModule
         {
             await client.LoginAsync(TokenType.Bot, config.Token);
             await client.StartAsync();
-            _ = CloseIdleConversations(linked.Token);
         }
         catch (Exception ex)
         {
@@ -145,29 +119,14 @@ public class DiscordModule : BackgroundService, IDiscordModule
         try { await Task.Delay(Timeout.Infinite, linked.Token); }
         catch (OperationCanceledException) { }
 
-        if (authFailed)
-        {
-            _logger.LogError("Discord authentication failed (401 Unauthorized) - module disabled, will not retry.");
-            try { await client.StopAsync(); await client.LogoutAsync(); } catch { /* best-effort */ }
-        }
-    }
+        if (authFailed) _logger.LogError("Discord authentication failed (401 Unauthorized) - module disabled, will not retry.");
 
-    // A DM conversation ARI opened (discord_dm_user) that sits idle closes itself (telling the thread that opened it), so one she
-    // forgot to close can't swallow that person's DMs forever.
-    private async Task CloseIdleConversations(CancellationToken ct)
-    {
-        using PeriodicTimer timer = new(TimeSpan.FromMinutes(1));
-        try
-        {
-            while (await timer.WaitForNextTickAsync(ct))
-                foreach (ulong userId in DiscordConversations.Idle())
-                    if (DiscordConversations.CloseIdle(userId) is { } threadKey)
-                    {
-                        _logger.LogInformation("Closed idle DM conversation [{ThreadKey}]", threadKey);
-                        await llmModule.CloseThreadAsync(threadKey);
-                    }
-        }
-        catch (OperationCanceledException) { }
+        // Always let go of the connection. The module used to live as long as the program, but a plugin is switched off, updated and removed
+        // while ARI runs, and a client left connected keeps receiving messages and answering them.
+        // Leave every voice channel first: a bot that just logs out stays shown in the call until Discord times it out.
+        try { await LeaveVoiceChannelAsync().WaitAsync(TimeSpan.FromSeconds(5)); } catch { /* best-effort */ }
+        try { await client.StopAsync(); await client.LogoutAsync(); } catch { /* best-effort */ }
+        try { client.Dispose(); } catch { }
     }
 
     // Discord.Net auto-reconnects on every drop. When the drop is an auth failure (bad/revoked token),
@@ -227,26 +186,6 @@ public class DiscordModule : BackgroundService, IDiscordModule
         catch (Exception ex) { return ex.Message; }
     }
 
-    public async Task<string?> SendFileAsync(ulong channelId, string filePath, string? text = null)
-    {
-        try
-        {
-            if (client.GetChannel(channelId) is not IMessageChannel channel)
-                return "that Discord channel isn't reachable";
-            await channel.SendFileAsync(filePath, text);
-            return null;
-        }
-        catch (Exception ex) { return ex.Message; }
-    }
-
-    // Tells the thread it's a Discord conversation and where to send files back, so present_image can attach to a message.
-    private void BindThreadToChannel(string conversationKey, ISocketMessageChannel channel)
-    {
-        ARI.LLM.Thread thread = llmModule.GetOrCreateDialogueThread(conversationKey);
-        thread.Medium           = ThreadMedium.Discord;
-        thread.DiscordChannelId = channel.Id;
-    }
-
     public async Task NotifyMaster(string message)
     {
         IUser master = await client.GetUserAsync(config.MasterDiscordId);
@@ -254,8 +193,12 @@ public class DiscordModule : BackgroundService, IDiscordModule
         await dm.SendMessageAsync(message);
     }
 
+    // Shutdown announces going offline and then stops the plugin, which announces it too; say it once.
+    private int offlineSent;
+
     public async Task NotifyOffline()
     {
+        if (Interlocked.Exchange(ref offlineSent, 1) == 1) return;
         _logger.LogInformation("Notifying Master that ARI is going offline...");
 
         IUser master = await client.GetUserAsync(config.MasterDiscordId);
@@ -423,7 +366,7 @@ public class DiscordModule : BackgroundService, IDiscordModule
 
         // Defer immediately — sweep/refactor/backup can take well over 3 seconds.
         await cmd.DeferAsync(ephemeral: true);
-        string result = await llmModule.HandleCommand(null, commandText, isMaster: true) ?? $"Unknown command: {commandText}";
+        string result = await host.Command(commandText, isOwner: true) ?? $"Unknown command: {commandText}";
         await cmd.FollowupAsync(AsBlockQuote(result), ephemeral: true);
     }
 
@@ -450,20 +393,13 @@ public class DiscordModule : BackgroundService, IDiscordModule
     private async Task HandleDM(SocketMessage message)
     {
         bool isMaster = message.Author.Id == config.MasterDiscordId;
-        // A conversation ARI started with discord_dm_user: every DM from that person goes into it until she closes it.
-        DiscordConversations.Conversation? convo = DiscordConversations.OpenFor(message.Author.Id);
-        if (!isMaster && convo is null)
-        {
-            _logger.LogDebug("Ignored DM from non-Master user {UserId}", message.Author.Id);
-            return;
-        }
 
         // Slash commands are the primary path (OnSlashCommand).
         // Plain-text /commands in DMs are kept as a fallback — useful before global slash
         // commands have propagated, or if the interaction system fails.
         if (isMaster && message.Content.StartsWith("/", StringComparison.OrdinalIgnoreCase))
         {
-            string? result = await llmModule.HandleCommand(null, message.Content, isMaster: true);
+            string? result = await host.Command(message.Content, isOwner: true);
             if (result is not null)
             {
                 _logger.LogInformation("Command [{Input}] → {Result}", message.Content, result);
@@ -472,24 +408,24 @@ public class DiscordModule : BackgroundService, IDiscordModule
             return;
         }
 
-        DiscordConversations.Touch(message.Author.Id);
-        string conversationKey = convo?.ThreadKey ?? $"dm:{message.Author.Id}";
-        string timestamp = message.Timestamp.LocalDateTime.ToString("dd/MM/yyyy HH:mm");
-        string prompt = $"[{timestamp}] [{message.Author.Username} via DM]: {message.Content}";
-
         _logger.LogInformation("DM from {Username} ({UserId}): {Content}",
             message.Author.Username, message.Author.Id, message.Content);
 
-        BindThreadToChannel(conversationKey, message.Channel);
-        // The Master's own DM is theirs (so it shows in their list and can push to their devices). Everyone else's has no owner.
-        if (isMaster && ARI.Common.Shared.MasterUserId is { } masterId)
-            llmModule.GetOrCreateDialogueThread(conversationKey).OwnerId ??= masterId;
-        List<LlmAttachment>? attachments = message.Attachments.Count > 0
-            ? await UploadDiscordAttachments(message.Attachments, conversationKey)
-            : null;
         // Someone other than the Master only reaches ARI through a conversation she opened; it's guarded like a server.
-        string? platformContext = isMaster ? null : BuildDmPlatformContext(config.MasterDiscordId, message.Author.Username);
-        await SendLlmReply(message, conversationKey, prompt, message.Author.Username, platformContext, attachments);
+        await host.Receive(new Message
+        {
+            Service = SERVICE,
+            SenderId = message.Author.Id.ToString(),
+            SenderName = message.Author.Username,
+            ConversationId = message.Author.Id.ToString(),
+            Target = message.Channel.Id.ToString(),
+            IsDirect = true,
+            Place = "via DM",
+            Context = isMaster ? null : BuildDmPlatformContext(config.MasterDiscordId, message.Author.Username),
+            Text = message.Content,
+            Sent = message.Timestamp,
+            Files = FilesOf(message),
+        }, new Handling());
     }
 
     /// <summary>The Master and anyone on the whitelist may talk to ARI in a server, in text or by voice. Everyone else is ignored.</summary>
@@ -519,117 +455,101 @@ public class DiscordModule : BackgroundService, IDiscordModule
             return;
         }
 
-        string conversationKey = $"guild:{guildChannel.Guild.Id}";
         // Track the most recent text channel per guild so voice replies have a destination.
         if (message.Channel is ISocketMessageChannel textCh)
             lastTextChannels[guildChannel.Guild.Id] = textCh;
 
-        string content     = message.Content.Replace($"<@{client.CurrentUser.Id}>", "").Trim();
-        string timestamp   = message.Timestamp.LocalDateTime.ToString("dd/MM/yyyy HH:mm");
-        bool   isMaster     = message.Author.Id == config.MasterDiscordId;
         // Prefer server nickname → display name → username so Ari sees the name people actually go by.
         string displayName = message.Author is SocketGuildUser guildUser
             ? guildUser.Nickname ?? guildUser.DisplayName ?? guildUser.Username
             : message.Author.Username;
-        string masterTag   = isMaster ? " [MASTER]" : "";
-        string prompt      = $"[{timestamp}] [{displayName}{masterTag} in #{guildChannel.Name}]: {content}";
 
         _logger.LogInformation("Server message from {DisplayName} ({UserId}) in #{ChannelName}: {Content}",
             displayName, message.Author.Id, guildChannel.Name, message.Content);
 
-        if (!isMentioned && llmModule.AwarenessAvailable)
+        await host.Receive(new Message
         {
-            bool shouldRespond = await llmModule.EvaluateTextAwareness(conversationKey, prompt);
-            if (!shouldRespond)
-            {
-                _logger.LogInformation("Awareness gate: skipping response in [{ConversationKey}]", conversationKey);
-                return;
-            }
-        }
-
-        BindThreadToChannel(conversationKey, message.Channel);
-        List<LlmAttachment>? attachments = message.Attachments.Count > 0
-            ? await UploadDiscordAttachments(message.Attachments, conversationKey)
-            : null;
-        await SendLlmReply(message, conversationKey, prompt, displayName, BuildServerPlatformContext(config.MasterDiscordId), attachments);
+            Service = SERVICE,
+            SenderId = message.Author.Id.ToString(),
+            SenderName = displayName,
+            ConversationId = guildChannel.Guild.Id.ToString(),
+            Target = message.Channel.Id.ToString(),
+            IsDirect = false,
+            Addressed = isMentioned,
+            Place = $"in #{guildChannel.Name}",
+            Context = BuildServerPlatformContext(config.MasterDiscordId),
+            Text = message.Content.Replace($"<@{client.CurrentUser.Id}>", "").Trim(),
+            Sent = message.Timestamp,
+            Files = FilesOf(message),
+        }, new Handling { Gate = "awareness" });
     }
 
-    private async Task<List<LlmAttachment>> UploadDiscordAttachments(IReadOnlyCollection<DiscordAttachment> attachments, string threadKey)
+    private List<Upload> FilesOf(SocketMessage message)
     {
-        List<LlmAttachment> result = new();
-        foreach (DiscordAttachment att in attachments)
-        {
-            string mime    = att.ContentType ?? "application/octet-stream";
-            bool   isImage = mime.StartsWith("image/", StringComparison.OrdinalIgnoreCase);
-            string ext     = Path.GetExtension(att.Filename);
-
-            if (!isImage && !ReadableExtensions.Contains(ext))
+        List<Upload> files = new();
+        foreach (DiscordAttachment attachment in message.Attachments)
+            files.Add(new Upload
             {
-                _logger.LogDebug("Skipping unsupported Discord attachment: {Filename}", att.Filename);
-                continue;
-            }
-
-            byte[] bytes   = await httpClient.GetByteArrayAsync(att.Url);
-            string content = isImage ? Convert.ToBase64String(bytes) : Encoding.UTF8.GetString(bytes);
-
-            // Images are also saved to the thread's scratchpad (as in the app) so generate_image can use them as
-            // references. Discord filenames repeat ("image.png"), so the saved name gets a unique suffix.
-            string name = att.Filename;
-            if (isImage)
-            {
-                string safe = Path.GetFileName(att.Filename);
-                name = $"{Path.GetFileNameWithoutExtension(safe)}-{Guid.NewGuid().ToString("N")[..6]}{Path.GetExtension(safe)}";
-                string scratchDir = Paths.ScratchpadDir(threadKey);
-                Directory.CreateDirectory(scratchDir);
-                await File.WriteAllBytesAsync(Path.Combine(scratchDir, name), bytes);
-            }
-
-            result.Add(new LlmAttachment { Id = Guid.NewGuid().ToString("N"), Name = name, Content = content, IsImage = isImage, MimeType = mime });
-            _logger.LogDebug("Loaded Discord attachment: {Filename} ({Mime})", att.Filename, mime);
-        }
-        return result;
+                Name = attachment.Filename,
+                MimeType = attachment.ContentType ?? "application/octet-stream",
+                Read = () => httpClient.GetByteArrayAsync(attachment.Url),
+            });
+        return files;
     }
 
-    private async Task SendLlmReply(SocketMessage message, string conversationKey, string prompt, string username, string? platformContext = null, List<LlmAttachment>? attachments = null)
-    {
-        using CancellationTokenSource typingCts = new();
-        _ = KeepTyping(message.Channel, typingCts.Token);
+    // ── What ARI calls on this plugin as a channel ───────────────────────────
 
+    public async Task Deliver(Reply reply)
+    {
+        string text = reply.IsError ? AsBlockQuote(reply.Text) : reply.Text;
+        IMessageChannel? channel = ChannelFor(reply.Conversation);
+
+        if (channel is null)
+        {
+            // A direct chat's channel isn't cached after a restart; the person's DMs always work.
+            if (reply.Conversation.IsDirect && ulong.TryParse(reply.Conversation.Id, out ulong personId))
+            {
+                string? failure = await SendDirectMessageAsync(personId, text);
+                if (failure is not null) _logger.LogWarning("Couldn't deliver a reply to {PersonId}: {Failure}", personId, failure);
+            }
+            return;
+        }
+
+        foreach (string chunk in SplitIntoChunks(text))
+        {
+            await channel.SendMessageAsync(chunk);
+            await Task.Delay(MESSAGE_SEND_DELAY_MS);
+        }
+    }
+
+    public async Task Typing(Conversation conversation)
+    {
+        IMessageChannel? channel = ChannelFor(conversation);
+        if (channel is not null) await channel.TriggerTypingAsync();
+    }
+
+    public async Task<string?> SendFile(Conversation conversation, string path, string? text)
+    {
+        if (new FileInfo(path).Length > MAX_FILE_BYTES) return "it is too large to send on Discord (over 10 MB)";
+        IMessageChannel? channel = ChannelFor(conversation);
+        if (channel is null) return "that Discord channel isn't reachable";
         try
         {
-            string response = await llmModule.Prompt(conversationKey, prompt, username, platformContext, messageAttachments: attachments);
-            typingCts.Cancel();
-
-            // Strip internal markers that are only meaningful to the web client.
-            response = response.Replace("<!--ari-batch-end-->", "").Trim();
-
-            if (response.Equals(PassToken, StringComparison.OrdinalIgnoreCase) || response.Length == 0)
-            {
-                _logger.LogInformation("Ari chose not to respond in [{ConversationKey}]", conversationKey);
-                return;
-            }
-
-            _logger.LogInformation("ARI reply sent to {Username} [{ConversationKey}]",
-                message.Author.Username, conversationKey);
-
-            foreach (string chunk in SplitIntoChunks(response))
-            {
-                await message.Channel.SendMessageAsync(chunk);
-                await Task.Delay(MESSAGE_SEND_DELAY_MS);
-            }
+            await channel.SendFileAsync(path, text);
+            return null;
         }
-        catch (LlmRequestFailedException ex)
-        {
-            typingCts.Cancel();
-            _logger.LogError("LLM request failed: {Error}", ex.Message);
-            await message.Channel.SendMessageAsync(AsBlockQuote("A·R·I is unable to respond right now."));
-        }
-        catch (ModelNotFoundException ex)
-        {
-            typingCts.Cancel();
-            _logger.LogError("Dialogue model not available: {Error}", ex.Message);
-            await message.Channel.SendMessageAsync(AsBlockQuote("A·R·I is unable to respond right now."));
-        }
+        catch (Exception ex) { return ex.Message; }
+    }
+
+    public string? NameOf(string id) => ulong.TryParse(id, out ulong userId) ? GetUserName(userId) : null;
+
+    public Task Notify(Notice notice) => notice.Kind == NoticeKind.Offline ? NotifyOffline() : NotifyMaster(notice.Text);
+
+    private IMessageChannel? ChannelFor(Conversation conversation)
+    {
+        if (ulong.TryParse(conversation.Target, out ulong channelId) && client.GetChannel(channelId) is IMessageChannel channel) return channel;
+        if (!conversation.IsDirect && ulong.TryParse(conversation.Id, out ulong guildId) && lastTextChannels.TryGetValue(guildId, out ISocketMessageChannel? last)) return last;
+        return null;
     }
 
     public IReadOnlyList<VoiceChannelInfo> GetVoiceChannelsForUser(string username)
@@ -645,6 +565,10 @@ public class DiscordModule : BackgroundService, IDiscordModule
         }
         return results;
     }
+
+    /// <summary>The voice channel a user is in right now, in any server ARI shares with them, or null.</summary>
+    public SocketVoiceChannel? FindUserVoiceChannel(ulong userId) =>
+        client.Guilds.Select(g => g.GetUser(userId)?.VoiceChannel).FirstOrDefault(vc => vc is not null);
 
     public Task<string> JoinVoiceChannelAsync(ulong channelId)
     {
@@ -809,15 +733,17 @@ public class DiscordModule : BackgroundService, IDiscordModule
         {
             try
             {
-                using AudioOutStream pcm = audio.CreatePCMStream(AudioApplication.Voice);
+                // Opus is encoded here, not by Discord.Net's PCM stream — see OpusFrameEncoder.
+                using AudioOutStream opus = audio.CreateOpusStream();
+                using OpusFrameEncoder encoder = new();
                 while (!ct.IsCancellationRequested)
                 {
                     await writeLock.WaitAsync(ct);
-                    try   { await pcm.WriteAsync(SilenceFrame, ct); }
+                    try   { await opus.WriteAsync(encoder.Encode(SilenceFrame), ct); }
                     finally { writeLock.Release(); }
                     await Task.Delay(FRAME_ENCODE_DELAY_MS, ct);
                 }
-                await pcm.FlushAsync(ct);
+                await opus.FlushAsync(ct);
                 return; // clean shutdown
             }
             catch (OperationCanceledException) { return; }
@@ -840,8 +766,16 @@ public class DiscordModule : BackgroundService, IDiscordModule
             await writeLock.WaitAsync(ct);
             try
             {
-                using AudioOutStream stream = audio.CreatePCMStream(AudioApplication.Voice);
-                await stream.WriteAsync(pcm, ct);
+                using AudioOutStream stream = audio.CreateOpusStream();
+                using OpusFrameEncoder encoder = new();
+                byte[] frame = new byte[OpusFrameEncoder.FrameBytes];
+                for (int off = 0; off < pcm.Length; off += OpusFrameEncoder.FrameBytes)
+                {
+                    int n = Math.Min(OpusFrameEncoder.FrameBytes, pcm.Length - off);
+                    Array.Copy(pcm, off, frame, 0, n);
+                    if (n < frame.Length) Array.Clear(frame, n, frame.Length - n);   // pad the last frame with silence
+                    await stream.WriteAsync(encoder.Encode(frame), ct);
+                }
                 await stream.FlushAsync(ct);
             }
             finally { writeLock.Release(); }
@@ -850,11 +784,14 @@ public class DiscordModule : BackgroundService, IDiscordModule
         catch (Exception ex) { _logger.LogWarning("[Discord] SpeakIntoVoice failed: {Message}", ex.Message); }
     }
 
-    // StyleTTS2 outputs 22050 Hz mono 16-bit WAV. Discord wants 48000 Hz stereo 16-bit raw PCM.
+    // Voice engines output mono 16-bit WAV at their own rate (StyleTTS2 and KokoroRVC 24 kHz, RVC voices up to 48 kHz).
+    // Discord wants 48000 Hz stereo 16-bit raw PCM. The rate comes from the header: assuming one played every other
+    // engine at the wrong speed and pitch.
     private static byte[] ResampleWavTo48kHzStereo(byte[] wav)
     {
         const int headerSize = 44;
-        const int srcRate    = 22050;
+        int       srcRate    = wav.Length >= headerSize ? BitConverter.ToInt32(wav, 24) : 24000;
+        if (srcRate <= 0) srcRate = 24000;
         const int dstRate    = 48000;
         int       srcSamples = (wav.Length - headerSize) / 2;
         int       dstSamples = (int)((long)srcSamples * dstRate / srcRate);
@@ -870,15 +807,6 @@ public class DiscordModule : BackgroundService, IDiscordModule
             pcm[o + 2] = lo; pcm[o + 3] = hi; // R
         }
         return pcm;
-    }
-
-    private static async Task KeepTyping(IMessageChannel channel, CancellationToken ct)
-    {
-        while (!ct.IsCancellationRequested)
-        {
-            await channel.TriggerTypingAsync();
-            try { await Task.Delay(CRASH_RECOVERY_DELAY_MS, ct); } catch (TaskCanceledException) { break; }
-        }
     }
 
     private static string AsBlockQuote(string text) =>

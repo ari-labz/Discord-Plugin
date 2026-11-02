@@ -1,6 +1,7 @@
 using System.Text.Json;
 using ARI.Common;
 using ARI.LLM;
+using ARI.Sdk;
 using Microsoft.Extensions.Logging;
 
 namespace ARI.Plugins.Discord;
@@ -10,8 +11,11 @@ namespace ARI.Plugins.Discord;
 /// uses to act there. The control panel's Plugins page draws its card from <see cref="Settings"/>, so there is no Discord page of its own.
 /// It is also the worked example of how to write a plugin.
 /// </summary>
-public sealed class DiscordPlugin : IPlugin, IToolProvider
+public sealed class DiscordPlugin : IPlugin, IToolProvider, IChannel, INotifier
 {
+    /// <summary>The plugin ARI has loaded, which the tools use to reach the connection.</summary>
+    internal static DiscordPlugin? Current { get; private set; }
+
     private readonly IPluginHost host;
     private readonly ILoggerFactory loggers;
     private readonly SemaphoreSlim gate = new(1, 1);
@@ -19,7 +23,11 @@ public sealed class DiscordPlugin : IPlugin, IToolProvider
     private string? error;
 
     public DiscordPlugin(IPluginHost host)
-    { this.host = host; loggers = host.Loggers; }
+    {
+        this.host = host;
+        loggers = host.Loggers;
+        Current = this;
+    }
 
     public string Id => "discord";
     public string Name => "Discord";
@@ -35,8 +43,8 @@ public sealed class DiscordPlugin : IPlugin, IToolProvider
 
     public IReadOnlyList<ProvidedTool> Tools { get; } =
     [
-        new("discord_dm_user", "Send a Discord DM to anyone by user ID. It opens a conversation with them that gets all their DMs, which you handle there and which reports back to you.", t => new DiscordDmUser(t)),
-        new("discord_close_dm", "Close the DM conversation you opened with discord_dm_user once it's served its purpose.", _ => new DiscordCloseDm()),
+        new("discord_dm_user", "Send a Discord DM to anyone by user ID. It opens a conversation with them that gets all their DMs, which you handle there and which reports back to you.", t => new DiscordDmUser(t), Card: "messaging", Waits: DmLabels.Waits),
+        new("discord_close_dm", "Close the DM conversation you opened with discord_dm_user once it's served its purpose.", _ => new DiscordCloseDm(), Card: "closing"),
         new("discord_list_voice_channels", "List all Discord voice channels a given user is currently in, across all servers Ari is a member of.", _ => new DiscordListVoiceChannels()),
         new("discord_join_voice_channel", "Join a Discord voice channel by its channel ID, leaving any voice channel she is already in within the same server.", _ => new DiscordJoinVoiceChannel()),
         new("discord_leave_voice_channel", "Leave the voice channel Ari is currently in, optionally only in one server.", _ => new DiscordLeaveVoiceChannel()),
@@ -151,7 +159,8 @@ public sealed class DiscordPlugin : IPlugin, IToolProvider
             loggers.CreateLogger("ARI.Discord").LogInformation("Discord plugin is enabled. Starting...");
             try
             {
-                DiscordModule started = new(loggers, model, new DiscordConfig
+                await DiscordDependencies.EnsureLibDave();
+                DiscordModule started = new(host, model, new DiscordConfig
                 {
                     Enabled = s.Enabled, Token = s.Token, MasterDiscordId = s.MasterDiscordId,
                     WhitelistedUserIds = s.WhitelistedUserIds, WatchedChannelIds = s.WatchedChannelIds, AllowedGuildIds = s.AllowedGuildIds,
@@ -159,7 +168,7 @@ public sealed class DiscordPlugin : IPlugin, IToolProvider
                 await started.StartAsync(host.Stopping);
                 if (started.ExecuteTask is not null) host.Track(started.ExecuteTask);
                 module = started;
-                ARI.Common.Modules.Register(discord: started);
+                host.LinkOwner(DiscordModule.SERVICE, s.MasterDiscordId.ToString());
                 return null;
             }
             catch (Exception ex) { return error = ex.Message; }
@@ -178,11 +187,25 @@ public sealed class DiscordPlugin : IPlugin, IToolProvider
             await running.NotifyOffline();
             await running.StopAsync(host.Stopping);
             running.Dispose();
-            ARI.Common.Modules.ClearDiscord();
             loggers.CreateLogger("ARI.Discord").LogInformation("Discord stopped.");
         }
         finally { gate.Release(); }
     }
+
+    // ── What ARI calls on a plugin that carries a chat service ───────────────
+
+    public string Service => DiscordModule.SERVICE;
+
+    public Task Deliver(Reply reply) => module?.Deliver(reply) ?? Task.CompletedTask;
+
+    public Task Typing(Conversation conversation) => module?.Typing(conversation) ?? Task.CompletedTask;
+
+    public Task<string?> SendFile(Conversation conversation, string path, string? text) =>
+        module?.SendFile(conversation, path, text) ?? Task.FromResult<string?>("Discord isn't running.");
+
+    public string? NameOf(string externalId) => module?.NameOf(externalId);
+
+    public Task Notify(Notice notice) => module?.Notify(notice) ?? Task.CompletedTask;
 
     public async Task<string> RunActionAsync(string key)
     {

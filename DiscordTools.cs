@@ -33,7 +33,7 @@ internal sealed class DiscordListVoiceChannels : Tool
 
     internal override Task<ToolResult> Execute(string argsJson)
     {
-        if (Modules.Discord is not { } discord)
+        if (DiscordPlugin.Current?.Module is not { } discord)
             return Task.FromResult<ToolResult>("Discord is not connected.");
 
         JsonElement el;
@@ -64,33 +64,44 @@ internal sealed class DiscordJoinVoiceChannel : Tool
         function = new
         {
             name        = "discord_join_voice_channel",
-            description = "Join a Discord voice channel by its channel ID. ARI will leave any voice channel she is already in within the same server.",
+            description = "Join a Discord voice channel and talk there. Give channel_id for a specific channel, or leave it out to join " +
+                          "whoever asked: the voice channel user_id is in right now (default: your master), in any server you share with them. " +
+                          "Use this when someone says \"join me\", \"call me\" or \"hop in voice\". Discord doesn't let you join DM calls, only server " +
+                          "voice channels. You leave any channel you're already in within that server.",
             parameters  = new
             {
                 type       = "object",
                 properties = new
                 {
-                    channel_id = new { type = "string", description = "Discord voice channel ID (snowflake) to join." }
+                    channel_id = new { type = "string", description = "Discord voice channel ID (snowflake) to join. Omit to join user_id's current channel." },
+                    user_id    = new { type = "string", description = "Join the voice channel this Discord user is in. Defaults to your master." }
                 },
-                required = new[] { "channel_id" }
+                required = Array.Empty<string>()
             }
         }
     };
 
     internal override Task<ToolResult> Execute(string argsJson)
     {
-        if (Modules.Discord is not { } discord)
+        if (DiscordPlugin.Current?.Module is not { } discord)
             return Task.FromResult<ToolResult>("Discord is not connected.");
 
         JsonElement el;
         try { el = JsonDocument.Parse(string.IsNullOrWhiteSpace(argsJson) ? "{}" : argsJson).RootElement; }
         catch { return Task.FromResult<ToolResult>("Error: invalid arguments."); }
 
-        if (!el.TryGetProperty("channel_id", out JsonElement idEl) || idEl.GetString() is not { } idStr
-            || !ulong.TryParse(idStr, out ulong channelId))
-            return Task.FromResult<ToolResult>("Error: 'channel_id' is required and must be a Discord snowflake.");
+        if (el.TryGetProperty("channel_id", out JsonElement idEl) && idEl.GetString() is { Length: > 0 } idStr)
+            return ulong.TryParse(idStr, out ulong channelId)
+                ? discord.JoinVoiceChannelAsync(channelId).AsToolResult()
+                : Task.FromResult<ToolResult>("Error: 'channel_id' must be a Discord snowflake.");
 
-        return discord.JoinVoiceChannelAsync(channelId).AsToolResult();
+        // No channel: join the person where they are.
+        string? userStr = el.TryGetProperty("user_id", out JsonElement uEl) ? uEl.GetString() : null;
+        ulong userId = ulong.TryParse(userStr, out ulong u) ? u : discord.MasterDiscordId;
+        if (userId == 0) return Task.FromResult<ToolResult>("Error: no user_id given and no master Discord ID is configured.");
+        if (discord.FindUserVoiceChannel(userId) is not { } vc)
+            return Task.FromResult<ToolResult>($"<@{userId}> isn't in a voice channel I can see. Discord doesn't let me join DM calls, so they need to be in a server voice channel I'm in.");
+        return discord.JoinVoiceChannelAsync(vc.Id).AsToolResult();
     }
 }
 
@@ -117,7 +128,7 @@ internal sealed class DiscordLeaveVoiceChannel : Tool
 
     internal override Task<ToolResult> Execute(string argsJson)
     {
-        if (Modules.Discord is not { } discord)
+        if (DiscordPlugin.Current?.Module is not { } discord)
             return Task.FromResult<ToolResult>("Discord is not connected.");
 
         ulong? guildId = null;
@@ -136,7 +147,7 @@ internal sealed class DiscordLeaveVoiceChannel : Tool
 
 /// <summary>discord_dm_user: DM anyone by user ID. Opens a conversation (its own thread) with that person, which gets
 /// all their DMs and a brief from this thread; ARI talks it through there and reports the result back here. Can hold
-/// this turn until that report arrives. See <see cref="DiscordConversations"/> and <see cref="ParentReports"/>.</summary>
+/// this turn until that report arrives. See <see cref="Conversations"/> and <see cref="ParentReports"/>.</summary>
 internal sealed class DiscordDmUser(Thread parent) : Tool
 {
     private const int DefaultWaitSeconds = 300;
@@ -153,10 +164,11 @@ internal sealed class DiscordDmUser(Thread parent) : Tool
         function = new
         {
             name        = "discord_dm_user",
-            description = "Send a Discord DM to anyone by user ID. It opens a conversation with them that gets all their DMs; you handle it there, " +
-                          "using the brief, and report the result back here. Set wait_for_reply to hold your reply open until that report arrives; " +
+            description = "Send a Discord DM to anyone by user ID. It opens a conversation with them that gets all their DMs. It stays open until they've been " +
+                          "quiet for 30 minutes: you keep talking to them there, using the brief, and anything they ask you to pass on, or that you need back, " +
+                          "reaches this conversation as a report. Set wait_for_reply to hold your reply open until the first report arrives; " +
                           "if it comes later, it wakes this conversation. " +
-                          $"Your master's Discord user ID is {Modules.Discord?.MasterDiscordId}.",
+                          $"Your master's Discord user ID is {DiscordPlugin.Current?.Module?.MasterDiscordId}.",
             parameters  = new
             {
                 type       = "object",
@@ -164,7 +176,7 @@ internal sealed class DiscordDmUser(Thread parent) : Tool
                 {
                     user_id        = new { type = "string",  description = "Their Discord user ID (snowflake)." },
                     message        = new { type = "string",  description = "What to send." },
-                    brief          = new { type = "string",  description = "Everything the DM conversation needs to answer their follow-up questions on its own: who is asking, exactly what they asked and why, and what you need back." },
+                    brief          = new { type = "string",  description = "Everything the DM conversation needs to talk to them on its own: who is asking, exactly what they asked and why, what you need back, and that anything they ask you to pass on should come back here." },
                     wait_for_reply = new { type = "boolean", description = "Hold until the conversation reports back, and return the report." },
                     max_seconds    = new { type = "integer", description = $"Longest to wait (default {DefaultWaitSeconds}, max {MaxWaitSeconds})." }
                 },
@@ -175,7 +187,7 @@ internal sealed class DiscordDmUser(Thread parent) : Tool
 
     internal override async Task<ToolResult> Execute(string argsJson)
     {
-        if (Modules.Discord is not { } discord || Modules.Llm is not LLMModule llm) return "Discord is not connected.";
+        if (DiscordPlugin.Current?.Module is not { } discord || Modules.Llm is not LLMModule llm) return "Discord is not connected.";
 
         ulong userId; string message, brief = ""; bool wait = false; int maxSeconds = 0;
         try
@@ -195,10 +207,10 @@ internal sealed class DiscordDmUser(Thread parent) : Tool
         if (parent.IsGuarded && userId != discord.MasterDiscordId)
             return "[Error: in this conversation you can only DM your master.]";
 
-        (DiscordConversations.Conversation convo, bool isNew) = DiscordConversations.GetOrOpen(userId);
+        (Conversations.Chat convo, bool isNew) = llm.Channels.Conversations.GetOrOpen(DiscordModule.SERVICE, userId.ToString());
         if (await discord.SendDirectMessageAsync(userId, message) is { } failure)
         {
-            if (isNew) DiscordConversations.Close(userId);
+            if (isNew) llm.Channels.Conversations.Close(DiscordModule.SERVICE, userId.ToString());
             return $"[Error: couldn't send the DM: {failure}]";
         }
         llm.RecordAriMessage(convo.ThreadKey, message);
@@ -224,7 +236,7 @@ internal sealed class DiscordDmUser(Thread parent) : Tool
         string? stopped = null;
         while (true)
         {
-            if (ParentReports.TakeFrom(parent.Key, convo.ThreadKey) is { } report) return $"{opened}\n{DiscordConversations.ReportPrefix}{report}";
+            if (ParentReports.TakeFrom(parent.Key, convo.ThreadKey) is { } report) return $"{opened}\n{Conversations.REPORT_PREFIX}{report}";
             if (parent.HasInterjections)           { stopped = "Stopped waiting: a message arrived in this conversation. Read it; the report will still reach you."; break; }
             if (DateTime.Now >= until)             { stopped = $"No report within {seconds}s."; break; }
             if (parent.Ct.IsCancellationRequested) { stopped = "Your turn was stopped."; break; }
@@ -236,14 +248,19 @@ internal sealed class DiscordDmUser(Thread parent) : Tool
 
     private string BuildBrief(string brief, bool toMaster)
     {
+        ThreadMessage? request = parent.GetChatHistory(maxMessages: 8, maxChars: 4000).LastOrDefault(m => m.Role == "user" && !string.IsNullOrWhiteSpace(m.Content));
         string where = parent.Key.StartsWith("guild:", StringComparison.OrdinalIgnoreCase) ? "a Discord server channel"
                      : parent.Key.StartsWith("dm:", StringComparison.OrdinalIgnoreCase)    ? "another Discord DM"
                      : "a chat in the ARI app";
         StringBuilder sb = new();
         sb.AppendLine("--- **Why you're in this conversation** ---").AppendLine();
-        sb.AppendLine($"You opened this DM on behalf of {where}. Talk it through here and answer their questions from what you know below. " +
-                      "Once it's settled, call report_to_parent with what that conversation needs and done=true, which closes this DM; " +
-                      "use done=false only if more is still to come.");
+        sb.AppendLine($"You opened this DM on behalf of {where}. Everything said in this DM comes from the other person, talking to you; if it isn't clear who something they say is meant for, ask them. " +
+                      "The conversation stays open until they've been quiet for 30 minutes, so keep talking with them for as long as they want to, answering from what you know below.");
+        sb.AppendLine().AppendLine("Passing things back: if they ask you to tell the conversation that opened this something, or say anything it would want to know (an answer to what you came to ask, " +
+                                   "something you can't answer yourself), call report_to_parent with their words exactly as they wrote them, then answer them in your own voice, for example that you'll pass it on. " +
+                                   "Use done=false and the conversation stays open. Only use done=true when the conversation has clearly finished, or you were told to end it.");
+        if (request is not null) sb.AppendLine().AppendLine($"What you were asked, exactly ({request.Username}): {request.Content.Trim()}")
+                                   .AppendLine("(That is private to them. Use it to do the job; don't repeat more of it than the job needs.)");
         if (brief.Trim().Length > 0) sb.AppendLine().AppendLine($"Brief: {brief.Trim()}");
         if (toMaster)
         {
@@ -275,14 +292,15 @@ internal sealed class ReportToParent(Thread thread) : Tool
         function = new
         {
             name        = "report_to_parent",
-            description = "Send the result of this conversation back to the conversation that opened it, which acts on it. Only report what it needs, once it's settled; keep the back-and-forth here.",
+            description = "Send something from this conversation back to the one that opened it, which acts on it. Use it when they ask you to pass something on, or tell you something the other conversation needs: quote their words exactly. " +
+                          "The chat itself stays here and stays open. Then answer them in your own voice.",
             parameters  = new
             {
                 type       = "object",
                 properties = new
                 {
                     report = new { type = "string",  description = "What was decided or found out, with anything the other conversation needs to act on it." },
-                    done   = new { type = "boolean", description = "Also close this DM conversation. Their next DM starts a new one." }
+                    done   = new { type = "boolean", description = "Also close this DM conversation. Leave it off unless the conversation has clearly finished or you were told to end it. Their next DM starts a new one." }
                 },
                 required = new[] { "report" }
             }
@@ -305,19 +323,22 @@ internal sealed class ReportToParent(Thread thread) : Tool
         if (!llm.HasThread(parentKey))
             return Task.FromResult<ToolResult>("The conversation that opened this one has ended, so there's nobody to report to.");
 
-        DiscordConversations.Conversation? convo = DiscordConversations.ForThread(thread.Key);
-        string name = convo is not null ? Modules.Discord?.GetUserName(convo.UserId) ?? "them" : "them";
+        Conversations.Chat? convo = llm.Channels.Conversations.ForThread(thread.Key);
+        string name = convo is not null && ulong.TryParse(convo.PersonId, out ulong personId) ? DiscordPlugin.Current?.Module?.GetUserName(personId) ?? "them" : "them";
         bool closing = done && convo is not null;
+        // Their own words, as they wrote them, so the report never depends only on how this conversation summed them up.
+        List<string> theirs = thread.GetChatHistory(maxMessages: 12, maxChars: 3000).Where(m => m.Role == "user").TakeLast(4).Select(m => "- " + m.Content.Trim().Replace("\n", " ")).ToList();
+        string quoted = theirs.Count > 0 ? "\n\nTheir latest messages, exactly:\n" + string.Join("\n", theirs) : "";
         ParentReports.Send(parentKey, thread.Key,
-            $"[Report from your DM conversation with {name}{(closing ? "; it has closed itself" : "")}]\n{report.Trim()}");
+            $"[Report from your DM conversation with {name}{(closing ? "; it has closed itself" : "; it is still open")}]\n{report.Trim()}{quoted}");
 
         if (closing)
         {
-            DiscordConversations.Close(convo!.UserId);
+            llm.Channels.Conversations.Close(convo!.Service, convo.PersonId);
             llm.CloseThreadWhenIdle(thread.Key);
             return Task.FromResult<ToolResult>("Reported. This conversation is closed once you finish this reply.");
         }
-        return Task.FromResult<ToolResult>("Reported.");
+        return Task.FromResult<ToolResult>("Reported. This conversation stays open. Now answer them in your own voice, for example that you'll pass it on.");
     }
 }
 
@@ -353,12 +374,41 @@ internal sealed class DiscordCloseDm : Tool
         }
         catch (JsonException) { return Task.FromResult<ToolResult>("[Error: arguments weren't valid JSON.]"); }
 
-        if (DiscordConversations.Close(userId) is not { } threadKey)
+        if (Modules.Llm is not LLMModule llm) return Task.FromResult<ToolResult>("[Error: the language model module isn't running.]");
+        if (llm.Channels.Conversations.Close(DiscordModule.SERVICE, userId.ToString()) is not { } threadKey)
             return Task.FromResult<ToolResult>("There's no open conversation with them.");
-        if (Modules.Llm is LLMModule llm) _ = llm.CloseThreadAsync(threadKey);
+        _ = llm.CloseThreadAsync(threadKey);
         return Task.FromResult<ToolResult>("Closed. Their next DM starts a new conversation.");
     }
 
     internal override Func<string, string>? Display => args =>
         $"<!--ari-tool-start:discord_close_dm:{DmLabels.Name(args)}-->";
+}
+
+/// <summary>Chip labels for the DM tools: the person's name rather than their raw ID.</summary>
+internal static class DmLabels
+{
+    internal static string Name(string argsJson)
+    {
+        string? name = null;
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(argsJson);
+            if (doc.RootElement.TryGetProperty("user_id", out JsonElement idEl) && ulong.TryParse(idEl.ToString(), out ulong id))
+                name = DiscordPlugin.Current?.Module?.GetUserName(id);
+        }
+        catch (JsonException) { }
+        name = (name ?? "Discord user").Replace("|", " ").Replace(":", " ").Replace("\n", " ").Trim();
+        return ToolCallParser.EscapeLabel(name);
+    }
+
+    internal static bool Waits(string argsJson)
+    {
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(argsJson);
+            return doc.RootElement.TryGetProperty("wait_for_reply", out JsonElement w) && w.ValueKind == JsonValueKind.True;
+        }
+        catch (JsonException) { return false; }
+    }
 }

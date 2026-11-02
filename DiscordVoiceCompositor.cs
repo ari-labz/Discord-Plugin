@@ -15,7 +15,8 @@ namespace ARI.Plugins.Discord;
 /// </summary>
 internal sealed class DiscordVoiceCompositor : IDisposable
 {
-    private const int SilenceMs = 2000;
+    // The worker already ends each utterance on its own pause; this only waits for others in the room to chime in.
+    private const int SilenceMs = 700;
 
     private readonly LLMModule llm;
     private readonly string threadKey;
@@ -26,7 +27,7 @@ internal sealed class DiscordVoiceCompositor : IDisposable
     private readonly List<(string UserId, string Text, DateTime At)> lines = new();
     private readonly object _lock = new();
 
-    private CancellationTokenSource? speculativeCts;
+    private CancellationTokenSource? responseCts;
     private System.Threading.Timer? silenceTimer;
 
     internal DiscordVoiceCompositor(
@@ -47,94 +48,64 @@ internal sealed class DiscordVoiceCompositor : IDisposable
     internal void AddLine(string userId, string text)
     {
         if (string.IsNullOrWhiteSpace(text)) return;
-
-        string script;
         lock (_lock)
         {
             lines.Add((userId, text.Trim(), DateTime.UtcNow));
-            script = BuildScript();
-            // Reset the 2-second committed-response timer.
+            // Someone spoke: restart the wait for the room to go quiet, and stop any reply still being spoken to an
+            // earlier version of the conversation.
             silenceTimer?.Dispose();
             silenceTimer = new System.Threading.Timer(_ => OnSilence(), null, SilenceMs, Timeout.Infinite);
+            responseCts?.Cancel();
         }
-
-        // Cancel the previous speculative call and start a fresh one with the updated script.
-        StartSpeculative(script);
-    }
-
-    private void StartSpeculative(string script)
-    {
-        CancellationTokenSource newCts = new();
-        CancellationTokenSource? old;
-        lock (_lock) { old = speculativeCts; speculativeCts = newCts; }
-        old?.Cancel();
-        old?.Dispose();
-
-        string prompt = BuildPrompt(script, stillTalking: true);
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                // Fire with voice priority. The result is discarded if a newer speculative call
-                // supersedes this one (the CTS is cancelled). If the user goes silent before a
-                // newer call arrives, OnSilence() lets this one complete naturally.
-                await llm.PromptStreaming(
-                    threadKey, prompt, username: "voice",
-                    platformContext: platformContext,
-                    onDelta: _ => Task.CompletedTask,   // partials go to speech pipeline later; for now we just want the full response ready
-                    ct: newCts.Token,
-                    priority: InferencePriority.Voice);
-            }
-            catch (OperationCanceledException) { /* superseded — expected */ }
-            catch (Exception ex) { logger?.LogWarning(ex, "[VoiceCompositor] speculative call failed."); }
-        }, newCts.Token);
     }
 
     private void OnSilence()
     {
         string script;
-        CancellationTokenSource? currentCts;
+        CancellationTokenSource cts = new();
         lock (_lock)
         {
-            script     = BuildScript();
-            currentCts = speculativeCts;
-            speculativeCts = null; // claim it — we're committing this response
+            script = BuildScript();
+            lines.Clear();
+            responseCts?.Cancel();   // not disposed: its reply task may still be unwinding on that token
+            responseCts = cts;
         }
-
-        // If a speculative call is still running it likely has most of the response already —
-        // cancel it and do one clean committed call so we get the full response text to send.
-        currentCts?.Cancel();
-        currentCts?.Dispose();
-
         if (string.IsNullOrWhiteSpace(script)) return;
-
-        string prompt = BuildPrompt(script, stillTalking: false);
-        logger?.LogInformation("[VoiceCompositor] committing response for script:\n{Script}", script);
+        logger?.LogInformation("[VoiceCompositor] responding to:\n{Script}", script);
 
         _ = Task.Run(async () =>
         {
+            // Sentences are spoken in order as they're written, so she starts talking after the first one instead of
+            // after the whole reply. A spoken turn (one that streams text) runs on the fast voice agent with Recall.
+            System.Threading.Channels.Channel<string> spoken = System.Threading.Channels.Channel.CreateUnbounded<string>();
+            Task speaker = Task.Run(async () =>
+            {
+                await foreach (string sentence in spoken.Reader.ReadAllAsync(cts.Token))
+                    await sendReply(sentence);
+            }, cts.Token);
+            SentenceSplitter splitter = new(sentence =>
+            {
+                if (!sentence.Equals("[PASS]", StringComparison.OrdinalIgnoreCase)) spoken.Writer.TryWrite(sentence);
+            });
             try
             {
-                string response = await llm.Prompt(
-                    threadKey, prompt,
+                await llm.PromptStreaming(
+                    threadKey, BuildPrompt(script),
                     username:        "voice",
                     platformContext: platformContext,
-                    priority:        InferencePriority.Voice);
-
-                response = response.Replace("<!--ari-batch-end-->", "").Trim();
-                if (string.IsNullOrEmpty(response) || response.Equals("[PASS]", StringComparison.OrdinalIgnoreCase))
-                {
-                    logger?.LogInformation("[VoiceCompositor] no response (pass).");
-                    return;
-                }
-
-                await sendReply(response);
-
-                // Clear the buffer after a committed response.
-                lock (_lock) { lines.Clear(); }
+                    onDelta:         _ => Task.CompletedTask,
+                    ct:              cts.Token,
+                    priority:        InferencePriority.Voice,
+                    onTextDelta:     text => { splitter.Feed(text.Replace("<!--ari-batch-end-->", "")); return Task.CompletedTask; });
+                splitter.Flush();
             }
-            catch (OperationCanceledException) { /* session ended */ }
-            catch (Exception ex) { logger?.LogWarning(ex, "[VoiceCompositor] committed call failed."); }
+            catch (OperationCanceledException) { /* someone spoke again, or the session ended */ }
+            catch (Exception ex) { logger?.LogWarning(ex, "[VoiceCompositor] response failed."); }
+            finally
+            {
+                spoken.Writer.TryComplete();
+                try { await speaker; } catch { /* cancelled */ }
+            }
         });
     }
 
@@ -144,12 +115,40 @@ internal sealed class DiscordVoiceCompositor : IDisposable
         return string.Join("\n", lines.Select(l => $"{l.UserId}: {l.Text}"));
     }
 
-    private static string BuildPrompt(string script, bool stillTalking)
+    private static string BuildPrompt(string script) => $"[Voice conversation transcript]\n{script}";
+
+    /// <summary>Turns streamed reply text (cumulative) into speakable pieces: the first clause as soon as it's written,
+    /// then whole sentences.</summary>
+    private sealed class SentenceSplitter(Action<string> emit)
     {
-        string suffix = stillTalking
-            ? "\n[Note: the speaker(s) may still be talking — this is a speculative pre-think. Prepare a response but do not commit yet.]"
-            : "";
-        return $"[Voice conversation transcript]\n{script}{suffix}";
+        private string full = "";
+        private int done;
+
+        internal void Feed(string cumulative)
+        {
+            if (cumulative.Length < done) done = 0;
+            full = cumulative;
+            for (int i = done; i < full.Length - 1; i++)
+            {
+                char c = full[i];
+                bool end    = c is '.' or '!' or '?' or '\n';
+                bool clause = done == 0 && c is ',' or ';' or ':' or '—';
+                if (!(end || clause) || !char.IsWhiteSpace(full[i + 1])) continue;
+                string piece = full[done..(i + 1)].Trim();
+                if (piece.Length < (clause ? 20 : 12)) continue;
+                emit(Clean(piece));
+                done = i + 1;
+            }
+        }
+
+        internal void Flush()
+        {
+            string rest = Clean(full[Math.Min(done, full.Length)..]);
+            if (rest.Length > 0) emit(rest);
+            done = full.Length;
+        }
+
+        private static string Clean(string s) => new string(s.Where(ch => ch is not ('*' or '`' or '#')).ToArray()).Trim();
     }
 
     public void Dispose()
@@ -157,8 +156,8 @@ internal sealed class DiscordVoiceCompositor : IDisposable
         lock (_lock)
         {
             silenceTimer?.Dispose();
-            speculativeCts?.Cancel();
-            speculativeCts?.Dispose();
+            responseCts?.Cancel();
+            responseCts?.Dispose();
         }
     }
 }

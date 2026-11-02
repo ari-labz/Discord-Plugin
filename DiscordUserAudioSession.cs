@@ -112,6 +112,9 @@ internal sealed class DiscordUserAudioSession : IAsyncDisposable
     private async Task PumpAudioAsync(ClientWebSocket ws, CancellationToken ct)
     {
         // PcmCaptureSink receives decoded PCM from OpusDecodeStream and queues it for the VAD loop.
+        int frames = 0, skipped = 0;
+        double maxRms = 0;
+        DateTime nextReport = DateTime.UtcNow.AddSeconds(10);
         PcmCaptureSink sink    = new();
         using OpusDecodeStream decoder = new(sink);
 
@@ -126,9 +129,18 @@ internal sealed class DiscordUserAudioSession : IAsyncDisposable
                     // Empty payload = DTX silence marker — opus_decode(non-null, len=0) returns BadArg.
                     // Treat as silence and skip; the VAD gate will handle the resulting gap naturally.
                     if (frame.Payload.Length == 0) continue;
+                    frames++;
                     decoder.WriteHeader(frame.Sequence, frame.Timestamp, frame.Missed);
                     try { await decoder.WriteAsync(frame.Payload, 0, frame.Payload.Length, ct); }
-                    catch (InvalidDataException) { /* DAVE E2EE: malformed/transitional frame — skip */ }
+                    catch (InvalidDataException) { skipped++; /* DAVE E2EE: malformed/transitional frame — skip */ }
+                    if (DateTime.UtcNow >= nextReport)
+                    {
+                        // Receive health every 10 s: frames in, how many couldn't be decoded, how loud the decoded audio was —
+                        // so "she doesn't hear me" splits into no audio, undecodable audio, or audio too quiet for the gate.
+                        logger?.LogInformation("[VoiceSession:{UserId}] {Frames} frames in, {Skipped} undecodable, loudest rms {Rms:F0} (gate {Gate}).",
+                            userId, frames, skipped, maxRms, RmsThreshold);
+                        frames = skipped = 0; maxRms = 0; nextReport = DateTime.UtcNow.AddSeconds(10);
+                    }
                 }
             }
             catch (OperationCanceledException) { }
@@ -144,6 +156,7 @@ internal sealed class DiscordUserAudioSession : IAsyncDisposable
         await foreach (byte[] pcm in sink.Reader.ReadAllAsync(ct))
         {
             double rms  = ComputeRms(pcm, pcm.Length);
+            if (rms > maxRms) maxRms = rms;
             bool   loud = rms >= RmsThreshold;
 
             if (loud)
