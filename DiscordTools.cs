@@ -249,8 +249,8 @@ internal sealed class DiscordDmUser(Thread parent) : Tool
     private string BuildBrief(string brief, bool toMaster)
     {
         ThreadMessage? request = parent.GetChatHistory(maxMessages: 8, maxChars: 4000).LastOrDefault(m => m.Role == "user" && !string.IsNullOrWhiteSpace(m.Content));
-        string where = parent.Key.StartsWith("guild:", StringComparison.OrdinalIgnoreCase) ? "a Discord server channel"
-                     : parent.Key.StartsWith("dm:", StringComparison.OrdinalIgnoreCase)    ? "another Discord DM"
+        string where = parent.IsSharedChannel                    ? "a Discord server channel"
+                     : parent.Medium == ThreadMedium.Channel     ? "another Discord DM"
                      : "a chat in the ARI app";
         StringBuilder sb = new();
         sb.AppendLine("--- **Why you're in this conversation** ---").AppendLine();
