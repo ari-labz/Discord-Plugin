@@ -198,7 +198,7 @@ public class DiscordModule : BackgroundService
 
     public async Task NotifyOffline()
     {
-        if (Interlocked.Exchange(ref offlineSent, 1) == 1) return;
+        if (Interlocked.Exchange(ref offlineSent, 1) == 1 || Shared.DevMode) return;
         _logger.LogInformation("Notifying Master that ARI is going offline...");
 
         IUser master = await client.GetUserAsync(config.MasterDiscordId);
@@ -278,6 +278,8 @@ public class DiscordModule : BackgroundService
         {
             IUser master = await client.GetUserAsync(config.MasterDiscordId);
             knownNames[master.Id] = master.GlobalName ?? master.Username;
+            // A dev run restarts all the time; saying so each time would only be noise in the owner's DMs.
+            if (Shared.DevMode) return;
             IDMChannel dm = await master.CreateDMChannelAsync();
             await dm.SendMessageAsync(AsBlockQuote("A·R·I is online."));
             _logger.LogInformation("Sent online notification to Master {MasterDiscordId}", config.MasterDiscordId);
