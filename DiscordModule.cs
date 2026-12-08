@@ -171,6 +171,7 @@ public class DiscordModule : BackgroundService
             IUser? user = await client.GetUserAsync(userId);
             if (user is null) return "no Discord user with that ID is reachable from ARI's servers";
             knownNames[userId] = user.GlobalName ?? user.Username;
+            DiscordContacts.Seen(userId, user.Username, user.GlobalName);
             IDMChannel dm = await user.CreateDMChannelAsync();
             foreach (string chunk in SplitIntoChunks(message))
             {
@@ -278,6 +279,7 @@ public class DiscordModule : BackgroundService
         {
             IUser master = await client.GetUserAsync(config.MasterDiscordId);
             knownNames[master.Id] = master.GlobalName ?? master.Username;
+            DiscordContacts.Seen(master.Id, master.Username, master.GlobalName, "master");
             // A dev run restarts all the time; saying so each time would only be noise in the owner's DMs.
             if (Shared.DevMode) return;
             IDMChannel dm = await master.CreateDMChannelAsync();
@@ -385,6 +387,7 @@ public class DiscordModule : BackgroundService
         }
 
         knownNames[message.Author.Id] = message.Author.GlobalName ?? message.Author.Username;
+        DiscordContacts.Seen(message.Author.Id, message.Author.Username, message.Author.GlobalName, (message.Author as IGuildUser)?.Nickname);
 
         if (message.Channel is IDMChannel)
             await HandleDM(message);

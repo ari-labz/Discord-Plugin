@@ -168,7 +168,8 @@ internal sealed class DiscordDmUser(Thread parent) : Tool
                           "quiet for 30 minutes: you keep talking to them there, using the brief, and anything they ask you to pass on, or that you need back, " +
                           "reaches this conversation as a report. Set wait_for_reply to hold your reply open until the first report arrives; " +
                           "if it comes later, it wakes this conversation. " +
-                          $"Your master's Discord user ID is {DiscordPlugin.Current?.Module?.MasterDiscordId}.",
+                          "Get the user ID with discord_find_user. If they aren't found, ask whoever you're talking to for it " +
+                          "(in Discord: right-click the person, Copy User ID) and save it with discord_save_user. Never guess an ID.",
             parameters  = new
             {
                 type       = "object",
@@ -248,7 +249,7 @@ internal sealed class DiscordDmUser(Thread parent) : Tool
 
     private string BuildBrief(string brief, bool toMaster)
     {
-        ThreadMessage? request = parent.GetChatHistory(maxMessages: 8, maxChars: 4000).LastOrDefault(m => m.Role == "user" && !string.IsNullOrWhiteSpace(m.Content));
+        ThreadMessage? request = parent.GetChatHistory(maxMessages: 8, maxChars: 4000).LastOrDefault(m => m.Role == MessageRole.User && !string.IsNullOrWhiteSpace(m.Content));
         string where = parent.IsSharedChannel                    ? "a Discord server channel"
                      : parent.Medium == ThreadMedium.Channel     ? "another Discord DM"
                      : "a chat in the ARI app";
@@ -269,7 +270,7 @@ internal sealed class DiscordDmUser(Thread parent) : Tool
             {
                 sb.AppendLine().AppendLine("Recent messages in that conversation:");
                 foreach (ThreadMessage msg in recent)
-                    sb.AppendLine($"{(msg.Role == "assistant" ? "ARI" : msg.Username)}: {msg.Content}");
+                    sb.AppendLine($"{(msg.Role == MessageRole.Assistant ? "ARI" : msg.Username)}: {msg.Content}");
             }
         }
         return sb.ToString().TrimEnd();
@@ -327,7 +328,7 @@ internal sealed class ReportToParent(Thread thread) : Tool
         string name = convo is not null && ulong.TryParse(convo.PersonId, out ulong personId) ? DiscordPlugin.Current?.Module?.GetUserName(personId) ?? "them" : "them";
         bool closing = done && convo is not null;
         // Their own words, as they wrote them, so the report never depends only on how this conversation summed them up.
-        List<string> theirs = thread.GetChatHistory(maxMessages: 12, maxChars: 3000).Where(m => m.Role == "user").TakeLast(4).Select(m => "- " + m.Content.Trim().Replace("\n", " ")).ToList();
+        List<string> theirs = thread.GetChatHistory(maxMessages: 12, maxChars: 3000).Where(m => m.Role == MessageRole.User).TakeLast(4).Select(m => "- " + m.Content.Trim().Replace("\n", " ")).ToList();
         string quoted = theirs.Count > 0 ? "\n\nTheir latest messages, exactly:\n" + string.Join("\n", theirs) : "";
         ParentReports.Send(parentKey, thread.Key,
             $"[Report from your DM conversation with {name}{(closing ? "; it has closed itself" : "; it is still open")}]\n{report.Trim()}{quoted}");
@@ -410,5 +411,85 @@ internal static class DmLabels
             return doc.RootElement.TryGetProperty("wait_for_reply", out JsonElement w) && w.ValueKind == JsonValueKind.True;
         }
         catch (JsonException) { return false; }
+    }
+}
+
+internal sealed class DiscordFindUser : Tool
+{
+    internal override string Name => "discord_find_user";
+
+    internal override object Schema => new
+    {
+        type = "function",
+        function = new
+        {
+            name        = "discord_find_user",
+            description = "Find someone's Discord user ID by a name they go by (username, display name, nickname or a name you saved). " +
+                          "\"master\" finds your master. If nobody matches, ask for their user ID instead of guessing.",
+            parameters  = new
+            {
+                type       = "object",
+                properties = new { name = new { type = "string", description = "A name they go by." } },
+                required   = new[] { "name" }
+            }
+        }
+    };
+
+    internal override Task<ToolResult> Execute(string argsJson)
+    {
+        string name;
+        try { name = JsonDocument.Parse(argsJson).RootElement.GetProperty("name").GetString() ?? ""; }
+        catch { return Task.FromResult<ToolResult>("[Error: 'name' is required.]"); }
+        if (name.Trim().Length == 0) return Task.FromResult<ToolResult>("[Error: 'name' is required.]");
+        List<(ulong Id, List<string> Names)> found = DiscordContacts.Find(name);
+        if (found.Count == 0)
+            return Task.FromResult<ToolResult>($"No one called \"{name}\" is known on Discord. Ask for their Discord user ID (right-click them, Copy User ID), then save it with discord_save_user.");
+        if (found.Count > 1 && !found[0].Names.Any(n => n.Equals(name.Trim().TrimStart('@'), StringComparison.OrdinalIgnoreCase)))
+            return Task.FromResult<ToolResult>("Several people match; ask which one is meant:\n" + string.Join("\n", found.Take(5).Select(f => $"- {f.Id}: {string.Join(", ", f.Names)}")));
+        (ulong id, List<string> names) = found[0];
+        return Task.FromResult<ToolResult>($"{id} ({string.Join(", ", names)})");
+    }
+}
+
+internal sealed class DiscordSaveUser : Tool
+{
+    internal override string Name => "discord_save_user";
+
+    internal override object Schema => new
+    {
+        type = "function",
+        function = new
+        {
+            name        = "discord_save_user",
+            description = "Remember a Discord user ID and every name or alias someone goes by (a real name and an online handle are one person, one ID), so any of them finds the same person with discord_find_user. Adds to the names already saved. " +
+                          "Only with an ID you were given or saw, never one you worked out.",
+            parameters  = new
+            {
+                type       = "object",
+                properties = new
+                {
+                    user_id = new { type = "string", description = "Their Discord user ID (snowflake)." },
+                    names   = new { type = "array", items = new { type = "string" }, description = "Every name and alias they go by (real name, nickname, online handles): all of them point to this one ID." }
+                },
+                required = new[] { "user_id", "names" }
+            }
+        }
+    };
+
+    internal override Task<ToolResult> Execute(string argsJson)
+    {
+        ulong userId; List<string> names = [];
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(argsJson);
+            if (!doc.RootElement.TryGetProperty("user_id", out JsonElement idEl) || !ulong.TryParse(idEl.ToString(), out userId))
+                return Task.FromResult<ToolResult>("[Error: 'user_id' must be a Discord user ID.]");
+            if (doc.RootElement.TryGetProperty("names", out JsonElement n) && n.ValueKind == JsonValueKind.Array)
+                names = n.EnumerateArray().Select(x => x.GetString() ?? "").Where(x => x.Trim().Length > 0).ToList();
+        }
+        catch (JsonException) { return Task.FromResult<ToolResult>("[Error: arguments weren't valid JSON.]"); }
+        if (names.Count == 0) return Task.FromResult<ToolResult>("[Error: give at least one name.]");
+        DiscordContacts.AddNames(userId, names);
+        return Task.FromResult<ToolResult>($"Saved {userId} as {string.Join(", ", names)}.");
     }
 }

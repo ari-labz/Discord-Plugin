@@ -39,11 +39,13 @@ public sealed class DiscordPlugin : IPlugin, IToolProvider, IChannel, INotifier
 
     public IReadOnlyDictionary<string, string> Source { get; } = PluginSource.Embedded(typeof(DiscordPlugin).Assembly);
 
-    public string ToolsDescription => "Discord: DM anyone (and wait for their reply), close a DM conversation, find which voice channel a user is in, join a voice channel, or leave one.";
+    public string ToolsDescription => "Discord: find someone's user ID by name (ask for it if they aren't known, never guess), DM anyone (and wait for their reply), close a DM conversation, find which voice channel a user is in, join a voice channel, or leave one.";
 
     public IReadOnlyList<ProvidedTool> Tools { get; } =
     [
         new("discord_dm_user", "Send a Discord DM to anyone by user ID. It opens a conversation with them that gets all their DMs, which you handle there and which reports back to you.", t => new DiscordDmUser(t), Card: "messaging", Waits: DmLabels.Waits),
+        new("discord_find_user", "Find someone's Discord user ID by a name they go by.", _ => new DiscordFindUser()),
+        new("discord_save_user", "Remember a Discord user ID and the names someone goes by.", _ => new DiscordSaveUser()),
         new("discord_close_dm", "Close the DM conversation you opened with discord_dm_user once it's served its purpose.", _ => new DiscordCloseDm(), Card: "closing"),
         new("discord_list_voice_channels", "List all Discord voice channels a given user is currently in, across all servers Ari is a member of.", _ => new DiscordListVoiceChannels()),
         new("discord_join_voice_channel", "Join a Discord voice channel by its channel ID, leaving any voice channel she is already in within the same server.", _ => new DiscordJoinVoiceChannel()),
