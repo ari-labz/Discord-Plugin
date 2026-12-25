@@ -40,7 +40,7 @@ internal sealed class DiscordUserAudioSession : IAsyncDisposable
     private const int DISPOSE_GRACE_DELAY_MS      = 50;
     private const int WEBSOCKET_BUFFER_SIZE_BYTES = 64 * 1024;
 
-    private readonly string userId;
+    private readonly ulong userId;
     private readonly AudioInStream opusStream;
     private readonly string whisperUrl;
     private readonly DiscordVoiceCompositor compositor;
@@ -48,7 +48,7 @@ internal sealed class DiscordUserAudioSession : IAsyncDisposable
     private readonly CancellationTokenSource cts = new();
 
     internal DiscordUserAudioSession(
-        string userId,
+        ulong userId,
         AudioInStream opusStream,
         string whisperUrl,
         DiscordVoiceCompositor compositor,

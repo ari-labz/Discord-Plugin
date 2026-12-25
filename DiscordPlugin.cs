@@ -7,7 +7,7 @@ using Microsoft.Extensions.Logging;
 namespace ARI.Plugins.Discord;
 
 /// <summary>
-/// Discord as a plugin. It owns the connection to Discord (<see cref="DiscordModule"/>), the settings that go with it, and the five tools Ari
+/// Discord as a plugin. It owns the connection to Discord (<see cref="DiscordModule"/>), the settings that go with it, and the tools Ari
 /// uses to act there. The control panel's Plugins page draws its card from <see cref="Settings"/>, so there is no Discord page of its own.
 /// It is also the worked example of how to write a plugin.
 /// </summary>
@@ -31,7 +31,7 @@ public sealed class DiscordPlugin : IPlugin, IToolProvider, IChannel, INotifier
 
     public string Id => "discord";
     public string Name => "Discord";
-    public string Description => "Reads and replies to messages in Discord servers and DMs, and joins voice channels. Adds five tools so Ari can DM people, report back, and move between voice channels.";
+    public string Description => "Reads and replies to messages in Discord servers and DMs, and joins voice channels. Adds tools so Ari can DM people, read and post in channels, react, and move between voice channels.";
     public string Author => "first-party";
 
     public byte[]? Icon => File.Exists(IconPath) ? File.ReadAllBytes(IconPath) : null;
@@ -39,7 +39,7 @@ public sealed class DiscordPlugin : IPlugin, IToolProvider, IChannel, INotifier
 
     public IReadOnlyDictionary<string, string> Source { get; } = PluginSource.Embedded(typeof(DiscordPlugin).Assembly);
 
-    public string ToolsDescription => "Discord: find someone's user ID by name (ask for it if they aren't known, never guess), DM anyone (and wait for their reply), close a DM conversation, find which voice channel a user is in, join a voice channel, or leave one.";
+    public string ToolsDescription => "Discord: find someone's user ID by name (ask for it if they aren't known, never guess), DM anyone (and wait for their reply), close a DM conversation, find which voice channel a user is in, join a voice channel, or leave one. In servers: list the channels, read what was said in one, post in one, or react to a message.";
 
     public IReadOnlyList<ProvidedTool> Tools { get; } =
     [
@@ -50,15 +50,27 @@ public sealed class DiscordPlugin : IPlugin, IToolProvider, IChannel, INotifier
         new("discord_list_voice_channels", "List all Discord voice channels a given user is currently in, across all servers Ari is a member of.", _ => new DiscordListVoiceChannels()),
         new("discord_join_voice_channel", "Join a Discord voice channel by its channel ID, leaving any voice channel she is already in within the same server.", _ => new DiscordJoinVoiceChannel()),
         new("discord_leave_voice_channel", "Leave the voice channel Ari is currently in, optionally only in one server.", _ => new DiscordLeaveVoiceChannel()),
+        new("discord_list_channels", "List the server channels Ari can read, with their IDs.", t => new DiscordListChannels(t)),
+        new("discord_read_channel", "Read the latest messages in a server channel.", t => new DiscordReadChannel(t)),
+        new("discord_post_message", "Post a message in a server channel.", t => new DiscordPostMessage(t)),
+        new("discord_react", "React to the message being answered with an emoji.", t => new DiscordReact(t)),
     ];
 
     public IReadOnlyList<PluginSetting> Settings { get; } =
     [
         new("token", "Bot token", PluginSettingType.Secret, "From the Discord developer portal. Never shown again once saved.", "Paste a bot token"),
         new("masterDiscordId", "Master's Discord ID", PluginSettingType.Text, "Who controls Ari on Discord. Only the Master can change this.", "e.g. 123456789012345678"),
-        new("whitelistedUserIds", "Whitelisted users", PluginSettingType.IdList, "People Ari will respond to, whether or not they have an account here.", "User ID"),
-        new("watchedChannelIds", "Watched channels", PluginSettingType.IdList, "Channels she reads and can reply in.", "Channel ID"),
+        new("respondToEveryone", "Respond to everyone", PluginSettingType.Toggle, "On: anyone in an allowed server can talk to her, by text or voice. Off: only you and the whitelisted users below. DMs are not affected. On Discord: /respond."),
+        new("whitelistedUserIds", "Whitelisted users", PluginSettingType.IdList, "People Ari will respond to in servers, whether or not they have an account here. On Discord: /whitelist user.", "User ID"),
+        new("listenInAllChannels", "Listen in all channels", PluginSettingType.Toggle, "On: she follows every channel she can read and type in, and decides when to answer. Off: only the whitelisted channels below. Mentioning her works in any channel either way. On Discord: /listen."),
+        new("watchedChannelIds", "Whitelisted channels", PluginSettingType.IdList, "Channels she follows. On Discord: use /whitelist channel in the channel itself.", "Channel ID"),
         new("allowedGuildIds", "Allowed servers", PluginSettingType.IdList, "Servers she is permitted to operate in.", "Server ID"),
+        new("blockedUserIds", "Blocked users", PluginSettingType.IdList, "People she never answers in servers. On Discord: /block.", "User ID"),
+        new("guestMessageLimit", "Message limit for others", PluginSettingType.Text, "How many messages someone who isn't whitelisted can send her every 10 minutes. 0 means no limit.", "20"),
+        new("approvalsInDms", "Approve from my DMs", PluginSettingType.Toggle, "When she needs your OK, she also sends you a DM with Approve and Deny buttons. The command she wants to run is in that message. For chats in the app, only after 20 seconds without an answer there."),
+        new("commandsFromDms", "Let my DMs run commands", PluginSettingType.Toggle, "On: she can use the shell, browser and other powerful tools when you ask in a DM, with the same approvals as in the app. Anyone who gets into your Discord account could then use them too."),
+        new("autoJoinChannelIds", "Voice channels to join with me", PluginSettingType.IdList, "She joins when you enter one of these, and leaves when everyone has gone.", "Voice channel ID"),
+        new("callNotes", "Take call notes", PluginSettingType.Toggle, "On: she tells everyone in the call that she is taking notes, then posts a short summary in the voice channel's chat when it ends. Only covers people who are allowed to talk to her."),
     ];
 
     public IReadOnlyList<PluginAction> Actions { get; } =
@@ -86,9 +98,17 @@ public sealed class DiscordPlugin : IPlugin, IToolProvider, IChannel, INotifier
         {
             ["token"] = !string.IsNullOrWhiteSpace(s.Token),
             ["masterDiscordId"] = s.MasterDiscordId == 0 ? "" : s.MasterDiscordId.ToString(),
+            ["respondToEveryone"] = s.RespondToEveryone,
+            ["listenInAllChannels"] = s.ListenInAllChannels,
             ["whitelistedUserIds"] = s.WhitelistedUserIds.Select(x => x.ToString()).ToArray(),
             ["watchedChannelIds"] = s.WatchedChannelIds.Select(x => x.ToString()).ToArray(),
             ["allowedGuildIds"] = s.AllowedGuildIds.Select(x => x.ToString()).ToArray(),
+            ["blockedUserIds"] = s.BlockedUserIds.Select(x => x.ToString()).ToArray(),
+            ["guestMessageLimit"] = s.GuestMessageLimit.ToString(),
+            ["approvalsInDms"] = s.ApprovalsInDms,
+            ["commandsFromDms"] = s.CommandsFromDms,
+            ["autoJoinChannelIds"] = s.AutoJoinChannelIds.Select(x => x.ToString()).ToArray(),
+            ["callNotes"] = s.CallNotes,
         };
     }
 
@@ -98,7 +118,11 @@ public sealed class DiscordPlugin : IPlugin, IToolProvider, IChannel, INotifier
         bool enabled = current.Enabled;
         string token = current.Token;
         ulong master = current.MasterDiscordId;
+        bool everyone = current.RespondToEveryone, allChannels = current.ListenInAllChannels;
         List<ulong> users = current.WhitelistedUserIds, channels = current.WatchedChannelIds, guilds = current.AllowedGuildIds;
+        List<ulong> blocked = current.BlockedUserIds, autoJoin = current.AutoJoinChannelIds;
+        int guestLimit = current.GuestMessageLimit;
+        bool approvals = current.ApprovalsInDms, commands = current.CommandsFromDms, notes = current.CallNotes;
 
         foreach ((string key, JsonElement value) in changes)
         {
@@ -117,9 +141,30 @@ public sealed class DiscordPlugin : IPlugin, IToolProvider, IChannel, INotifier
                     master = parsed;
                     break;
                 }
+                case "respondToEveryone": everyone = value.ValueKind == JsonValueKind.True; break;
+                case "listenInAllChannels": allChannels = value.ValueKind == JsonValueKind.True; break;
                 case "whitelistedUserIds": if (!TryIds(value, out users)) return "Whitelisted user IDs must be numeric."; break;
                 case "watchedChannelIds": if (!TryIds(value, out channels)) return "Watched channel IDs must be numeric."; break;
                 case "allowedGuildIds": if (!TryIds(value, out guilds)) return "Server IDs must be numeric."; break;
+                case "blockedUserIds": if (!TryIds(value, out blocked)) return "Blocked user IDs must be numeric."; break;
+                case "autoJoinChannelIds": if (!TryIds(value, out autoJoin)) return "Voice channel IDs must be numeric."; break;
+                case "guestMessageLimit":
+                {
+                    string raw = value.ToString().Trim();
+                    if (raw.Length == 0) guestLimit = DiscordMessageLimit.DEFAULT_LIMIT;
+                    else if (!int.TryParse(raw, out guestLimit) || guestLimit < 0) return "The message limit must be a whole number, or 0 for no limit.";
+                    break;
+                }
+                case "approvalsInDms": approvals = value.ValueKind == JsonValueKind.True; break;
+                case "commandsFromDms":
+                {
+                    bool on = value.ValueKind == JsonValueKind.True;
+                    // It hands the Master's own tools to a Discord account, so only the Master may.
+                    if (on && !current.CommandsFromDms && !callerIsMaster) return "Only the Master can let DMs run commands.";
+                    commands = on;
+                    break;
+                }
+                case "callNotes": notes = value.ValueKind == JsonValueKind.True; break;
                 default: return $"Discord has no setting called {key}.";
             }
         }
@@ -127,7 +172,10 @@ public sealed class DiscordPlugin : IPlugin, IToolProvider, IChannel, INotifier
         DiscordStore.Set(new DiscordSettings
         {
             Enabled = enabled, Token = token, MasterDiscordId = master,
+            RespondToEveryone = everyone, ListenInAllChannels = allChannels,
             WhitelistedUserIds = users, WatchedChannelIds = channels, AllowedGuildIds = guilds,
+            BlockedUserIds = blocked, GuestMessageLimit = guestLimit, AutoJoinChannelIds = autoJoin,
+            ApprovalsInDms = approvals, CommandsFromDms = commands, CallNotes = notes,
         });
         return null;
     }
@@ -165,8 +213,9 @@ public sealed class DiscordPlugin : IPlugin, IToolProvider, IChannel, INotifier
                 DiscordModule started = new(host, model, new DiscordConfig
                 {
                     Enabled = s.Enabled, Token = s.Token, MasterDiscordId = s.MasterDiscordId,
-                    WhitelistedUserIds = s.WhitelistedUserIds, WatchedChannelIds = s.WatchedChannelIds, AllowedGuildIds = s.AllowedGuildIds,
-                });
+                    AllowedGuildIds = s.AllowedGuildIds, GuestMessageLimit = s.GuestMessageLimit, AutoJoinChannelIds = s.AutoJoinChannelIds,
+                    CallNotes = s.CallNotes, ApprovalsInDms = s.ApprovalsInDms, CommandsFromDms = s.CommandsFromDms,
+                }, new DiscordAccess(s));
                 await started.StartAsync(host.Stopping);
                 if (started.ExecuteTask is not null) host.Track(started.ExecuteTask);
                 module = started;

@@ -29,6 +29,8 @@ internal sealed class DiscordVoiceReceiver : IAsyncDisposable
         Func<string, Task> sendReply,
         string whisperUrl,
         Func<ulong, bool> mayTalk,
+        Func<ulong, string> nameOf,
+        Action<ulong, string>? heard,
         ILogger? logger)
     {
         this.audioClient = audioClient;
@@ -36,7 +38,7 @@ internal sealed class DiscordVoiceReceiver : IAsyncDisposable
         this.mayTalk     = mayTalk;
         this.logger      = logger;
 
-        compositor = new DiscordVoiceCompositor(llm, threadKey, platformContext, sendReply, logger);
+        compositor = new DiscordVoiceCompositor(llm, threadKey, platformContext, sendReply, nameOf, heard, logger);
 
         audioClient.StreamCreated   += OnStreamCreated;
         audioClient.StreamDestroyed += OnStreamDestroyed;
@@ -82,7 +84,7 @@ internal sealed class DiscordVoiceReceiver : IAsyncDisposable
                     sessions.Remove(userId);
                     _ = old.DisposeAsync().AsTask();
                 }
-                DiscordUserAudioSession session = new(userId.ToString(), stream, whisperUrl, compositor, logger);
+                DiscordUserAudioSession session = new(userId, stream, whisperUrl, compositor, logger);
                 sessions[userId] = session;
                 session.Start();
                 logger?.LogInformation("[VoiceReceiver] started audio session for user {UserId}.", userId);

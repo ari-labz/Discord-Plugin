@@ -19,9 +19,34 @@ public sealed class DiscordSettings
     /// <summary>Reads the key this setting had before it was renamed, so an older Discord.json still loads. Never written back.</summary>
     [JsonPropertyName("OwnerId")]
     public ulong LegacyOwnerId { set { if (value != 0 && MasterDiscordId == 0) MasterDiscordId = value; } }
+
+    /// <summary>On: anyone in an allowed server gets an answer. Off: only the Master and whitelisted users.</summary>
+    public bool RespondToEveryone { get; set; }
+
+    /// <summary>On: she reads every channel she can read and type in. Off: only whitelisted channels.</summary>
+    public bool ListenInAllChannels { get; set; }
+
     public List<ulong> WhitelistedUserIds { get; set; } = [];
     public List<ulong> WatchedChannelIds { get; set; } = [];
     public List<ulong> AllowedGuildIds { get; set; } = [];
+
+    /// <summary>People ARI never answers in servers, even when whitelisted.</summary>
+    public List<ulong> BlockedUserIds { get; set; } = [];
+
+    /// <summary>Messages someone who isn't whitelisted may send her every ten minutes. 0 is no limit.</summary>
+    public int GuestMessageLimit { get; set; } = DiscordMessageLimit.DEFAULT_LIMIT;
+
+    /// <summary>Voice channels she joins when the Master does, and leaves when everyone has gone.</summary>
+    public List<ulong> AutoJoinChannelIds { get; set; } = [];
+
+    /// <summary>On: she says she is taking notes in a call, and posts a summary when it ends.</summary>
+    public bool CallNotes { get; set; }
+
+    /// <summary>On: approvals she is waiting for also come to the Master's DMs, with buttons.</summary>
+    public bool ApprovalsInDms { get; set; } = true;
+
+    /// <summary>On: the Master's DMs can use the tools that run commands, like their own chats in the app.</summary>
+    public bool CommandsFromDms { get; set; }
 }
 
 /// <summary>

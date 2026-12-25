@@ -22,9 +22,11 @@ internal sealed class DiscordVoiceCompositor : IDisposable
     private readonly string threadKey;
     private readonly string platformContext;
     private readonly Func<string, Task> sendReply;
+    private readonly Func<ulong, string> nameOf;
+    private readonly Action<ulong, string>? heard;
     private readonly ILogger? logger;
 
-    private readonly List<(string UserId, string Text, DateTime At)> lines = new();
+    private readonly List<(ulong UserId, string Text, DateTime At)> lines = new();
     private readonly object _lock = new();
 
     private CancellationTokenSource? responseCts;
@@ -35,19 +37,24 @@ internal sealed class DiscordVoiceCompositor : IDisposable
         string threadKey,
         string platformContext,
         Func<string, Task> sendReply,
+        Func<ulong, string> nameOf,
+        Action<ulong, string>? heard,
         ILogger? logger)
     {
         this.llm             = llm;
         this.threadKey       = threadKey;
         this.platformContext = platformContext;
         this.sendReply       = sendReply;
+        this.nameOf          = nameOf;
+        this.heard           = heard;
         this.logger          = logger;
     }
 
     /// <summary>Called by each user's audio session when Whisper emits a final transcript line.</summary>
-    internal void AddLine(string userId, string text)
+    internal void AddLine(ulong userId, string text)
     {
         if (string.IsNullOrWhiteSpace(text)) return;
+        heard?.Invoke(userId, text);
         lock (_lock)
         {
             lines.Add((userId, text.Trim(), DateTime.UtcNow));
@@ -112,7 +119,7 @@ internal sealed class DiscordVoiceCompositor : IDisposable
     private string BuildScript()
     {
         if (lines.Count == 0) return "";
-        return string.Join("\n", lines.Select(l => $"{l.UserId}: {l.Text}"));
+        return string.Join("\n", lines.Select(l => $"{nameOf(l.UserId)}: {l.Text}"));
     }
 
     private static string BuildPrompt(string script) => $"[Voice conversation transcript]\n{script}";
